@@ -12,6 +12,16 @@ const storageService = {
             if (raw) {
                 const parsed = JSON.parse(raw);
                 if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+                    // Netlify 정적 배포 시 최신 마스터 데이터(default-data.js)가 감지되면 자동 갱신
+                    if (typeof DEFAULT_INITIAL_DATA !== 'undefined' && DEFAULT_INITIAL_DATA.exported_at) {
+                        const defaultExported = DEFAULT_INITIAL_DATA.exported_at || '';
+                        const localExported = parsed.exported_at || '';
+                        if (defaultExported > localExported) {
+                            console.log('최신 마스터 데이터 배포 버전 감지: 로컬 스토리지 자동 동기화 완료');
+                            this.saveData(DEFAULT_INITIAL_DATA);
+                            return DEFAULT_INITIAL_DATA;
+                        }
+                    }
                     return parsed;
                 }
             }
