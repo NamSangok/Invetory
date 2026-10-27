@@ -1167,6 +1167,16 @@ import os
 os.makedirs("static", exist_ok=True)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
+@app.get("/app.js")
+def get_app_js():
+    return FileResponse("static/app.js")
+
+@app.get("/default-data.js")
+def get_default_data_js():
+    return FileResponse("static/default-data.js")
+
 @app.get("/")
 def read_root():
     return FileResponse("static/index.html")
+
+app.mount("/", StaticFiles(directory="static", html=True), name="static_root")
