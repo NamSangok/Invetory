@@ -235,6 +235,71 @@ const storageService = {
         return tx;
     },
 
+    addTransactionsBulk(txList) {
+        if (!Array.isArray(txList) || txList.length === 0) {
+            throw new Error('등록할 입출고 품목이 없습니다.');
+        }
+
+        const data = this.getData();
+        data.transactions = data.transactions || [];
+        const itemMap = new Map((data.items || []).map(i => [Number(i.id), i]));
+        const projectedStocks = new Map((data.items || []).map(i => [Number(i.id), Number(i.current_stock || 0)]));
+
+        // Atomic validation across all rows first
+        for (let idx = 0; idx < txList.length; idx++) {
+            const tx = txList[idx];
+            const item = itemMap.get(Number(tx.item_id));
+            if (!item) {
+                throw new Error(`${idx + 1}번째 행의 품목(ID: ${tx.item_id})을 찾을 수 없습니다.`);
+            }
+            const qty = parseInt(tx.quantity, 10) || 0;
+            if (qty <= 0) {
+                throw new Error(`[${item.name}] 수량은 1 이상이어야 합니다.`);
+            }
+            const currentProj = projectedStocks.get(Number(item.id));
+            if (tx.tx_type === 'out') {
+                if (currentProj < qty) {
+                    throw new Error(`[${item.name}] 출고 가능 재고가 부족합니다. (가용 재고: ${currentProj}${item.unit || 'EA'}, 추가 요청: ${qty}${item.unit || 'EA'})`);
+                }
+                projectedStocks.set(Number(item.id), currentProj - qty);
+            } else {
+                projectedStocks.set(Number(item.id), currentProj + qty);
+            }
+        }
+
+        let maxId = data.transactions.reduce((max, t) => Math.max(max, t.id || 0), 0);
+        const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
+        let totalQty = 0;
+
+        txList.forEach(tx => {
+            const item = itemMap.get(Number(tx.item_id));
+            const qty = parseInt(tx.quantity, 10);
+            item.current_stock = projectedStocks.get(Number(item.id));
+            totalQty += qty;
+            maxId += 1;
+            data.transactions.unshift({
+                id: maxId,
+                item_id: Number(tx.item_id),
+                tx_type: tx.tx_type,
+                sub_type: tx.sub_type || (tx.tx_type === 'in' ? '일반입고' : '일반출고'),
+                quantity: qty,
+                unit_price: parseInt(tx.unit_price, 10) || item.unit_price || 0,
+                lot_number: tx.lot_number || '',
+                company_name: tx.company_name || '',
+                worker: tx.worker || '',
+                note: tx.note || '',
+                timestamp: timestamp
+            });
+        });
+
+        this.saveData(data);
+        return {
+            count: txList.length,
+            total_quantity: totalQty,
+            message: `총 ${txList.length}건 (합계 ${totalQty.toLocaleString()}개)이 정상 일괄 처리되었습니다.`
+        };
+    },
+
     updateTransaction(id, updateData) {
         const data = this.getData();
         const tx = (data.transactions || []).find(t => t.id == id);
@@ -670,6 +735,10 @@ function resolveOfflineApi(url, options = {}) {
             return storageService.addTransaction(body);
         }
     }
+    if (path === '/api/transactions/bulk' && method === 'POST') {
+        const body = JSON.parse(options.body);
+        return storageService.addTransactionsBulk(body.items || []);
+    }
     if (path.startsWith('/api/transactions/')) {
         const id = path.split('/')[3];
         if (method === 'PUT') {
@@ -828,6 +897,7 @@ function openModal(id) {
 }
 
 function closeModal(id) {
+    if (typeof hideTxPickerMenus === 'function') hideTxPickerMenus();
     const modal = document.getElementById(id);
     if (modal) {
         modal.classList.add('hidden');
@@ -1498,18 +1568,7 @@ async function preloadItemOptions() {
         const { data: items } = await apiRequest('/api/items');
         cachedItems = items || [];
 
-        const inboundSelect = document.getElementById('inboundItemId');
-        const outboundSelect = document.getElementById('outboundItemId');
         const prodProductSelect = document.getElementById('prodModalProductId');
-
-        if (inboundSelect) {
-            inboundSelect.innerHTML = '<option value="">입고할 품목을 선택하세요</option>' +
-                cachedItems.map(i => `<option value="${i.id}">[${i.item_code}] ${i.name} (${i.spec || '-'}) - 현재: ${i.current_stock}${i.unit}</option>`).join('');
-        }
-        if (outboundSelect) {
-            outboundSelect.innerHTML = '<option value="">출고할 품목을 선택하세요</option>' +
-                cachedItems.map(i => `<option value="${i.id}">[${i.item_code}] ${i.name} (${i.spec || '-'}) - 출고가능: ${i.current_stock}${i.unit}</option>`).join('');
-        }
         if (prodProductSelect) {
             const products = cachedItems.filter(i => i.item_type === 'product');
             prodProductSelect.innerHTML = '<option value="">생산할 완제품을 선택하세요</option>' +
@@ -1520,136 +1579,497 @@ async function preloadItemOptions() {
     }
 }
 
-function updateInboundItemInfo() {
-    const itemId = document.getElementById('inboundItemId').value;
-    const item = cachedItems.find(i => i.id == itemId);
-    const hint = document.getElementById('inboundItemHint');
-    if (item && hint) {
-        hint.innerHTML = `현재고: <strong class="text-teal-700">${item.current_stock} ${item.unit}</strong> | 위치: <strong>${item.location || '-'}</strong> | 단가: ₩${(item.unit_price || 0).toLocaleString()}`;
-        if (item.unit_price && !document.getElementById('inboundUnitPrice').value) {
-            document.getElementById('inboundUnitPrice').value = item.unit_price;
-        }
+const TX_MODAL_CONFIG = {
+    in: {
+        modalId: 'inboundModal',
+        formId: 'inboundForm',
+        rowsId: 'inboundRowsBody',
+        searchId: 'inboundQuickSearch',
+        searchResultsId: 'inboundSearchResults',
+        summaryId: 'inboundBatchSummary',
+        submitBtnId: 'inboundSubmitBtn',
+        subTypeId: 'inboundSubType',
+        companyId: 'inboundCompany',
+        workerId: 'inboundWorker',
+        noteId: 'inboundNote',
+        label: '입고',
+        submitActionLabel: '입고 완료',
+        accentClass: 'text-sky-700',
+        focusRing: 'focus:ring-sky-500/20'
+    },
+    out: {
+        modalId: 'outboundModal',
+        formId: 'outboundForm',
+        rowsId: 'outboundRowsBody',
+        searchId: 'outboundQuickSearch',
+        searchResultsId: 'outboundSearchResults',
+        summaryId: 'outboundBatchSummary',
+        submitBtnId: 'outboundSubmitBtn',
+        subTypeId: 'outboundSubType',
+        companyId: 'outboundCompany',
+        workerId: 'outboundWorker',
+        noteId: 'outboundNote',
+        label: '출고',
+        submitActionLabel: '출고 확정',
+        accentClass: 'text-rose-700',
+        focusRing: 'focus:ring-rose-500/20'
     }
+};
+
+let activeTxPickerContext = null;
+
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
-function updateOutboundItemInfo() {
-    const itemId = document.getElementById('outboundItemId').value;
-    const item = cachedItems.find(i => i.id == itemId);
-    const hint = document.getElementById('outboundItemHint');
-    if (item && hint) {
-        hint.innerHTML = `출고 가능 현재고: <strong class="text-rose-700">${item.current_stock} ${item.unit}</strong> | 위치: <strong>${item.location || '-'}</strong>`;
-        if (item.unit_price && !document.getElementById('outboundUnitPrice').value) {
-            document.getElementById('outboundUnitPrice').value = item.unit_price;
+function findMatchingItems(query, limit = 40) {
+    const q = (query || '').trim().toLowerCase();
+    if (!q) return cachedItems.slice(0, limit);
+
+    const matches = [];
+    for (let i = 0; i < cachedItems.length; i++) {
+        const item = cachedItems[i];
+        const code = (item.item_code || '').toLowerCase();
+        const name = (item.name || '').toLowerCase();
+        const spec = (item.spec || '').toLowerCase();
+        if (code.includes(q) || name.includes(q) || spec.includes(q)) {
+            matches.push(item);
+            if (matches.length >= limit) break;
         }
     }
+    return matches;
+}
+
+function renderItemPickerOptionHtml(item, txType) {
+    const stockColor = txType === 'out'
+        ? (item.current_stock > 0 ? 'text-rose-700 bg-rose-50' : 'text-slate-400 bg-slate-100')
+        : 'text-teal-700 bg-teal-50';
+    return `
+        <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+                <span class="font-mono font-bold text-slate-700">[${escapeHtml(item.item_code)}]</span>
+                <span class="font-semibold text-slate-900 ml-1">${escapeHtml(item.name)}</span>
+                <span class="text-slate-400 ml-1">${escapeHtml(item.spec || '')}</span>
+            </div>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${stockColor}">
+                현재고: ${(item.current_stock || 0).toLocaleString()} ${escapeHtml(item.unit || 'EA')}
+            </span>
+        </div>
+    `;
+}
+
+function hideTxPickerMenus() {
+    const rowMenu = document.getElementById('txRowPickerMenu');
+    if (rowMenu) rowMenu.classList.add('hidden');
+    ['inboundSearchResults', 'outboundSearchResults'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.add('hidden');
+    });
+    activeTxPickerContext = null;
+}
+
+document.addEventListener('click', (e) => {
+    if (!e.target.closest('#txRowPickerMenu') &&
+        !e.target.closest('.tx-row-search-input') &&
+        !e.target.closest('#inboundQuickSearch') &&
+        !e.target.closest('#inboundSearchResults') &&
+        !e.target.closest('#outboundQuickSearch') &&
+        !e.target.closest('#outboundSearchResults')) {
+        hideTxPickerMenus();
+    }
+});
+
+async function openTxModal(txType, preselectedItemId = null) {
+    const cfg = TX_MODAL_CONFIG[txType];
+    if (!cfg) return;
+
+    document.getElementById(cfg.formId).reset();
+    document.getElementById(cfg.rowsId).innerHTML = '';
+    hideTxPickerMenus();
+
+    if (!cachedItems || cachedItems.length === 0) {
+        await preloadItemOptions();
+    } else {
+        preloadItemOptions();
+    }
+
+    const row = addTxModalRow(txType, preselectedItemId);
+    openModal(cfg.modalId);
+
+    setTimeout(() => {
+        if (preselectedItemId && row) {
+            row.querySelector('.tx-row-qty')?.focus();
+        } else {
+            document.getElementById(cfg.searchId)?.focus();
+        }
+    }, 50);
 }
 
 function openInboundModal(preselectedItemId = null) {
-    document.getElementById('inboundForm').reset();
-    preloadItemOptions().then(() => {
-        if (preselectedItemId) {
-            document.getElementById('inboundItemId').value = preselectedItemId;
-            updateInboundItemInfo();
-        }
-    });
-    openModal('inboundModal');
+    return openTxModal('in', preselectedItemId);
 }
 
 function openOutboundModal(preselectedItemId = null) {
-    document.getElementById('outboundForm').reset();
-    preloadItemOptions().then(() => {
-        if (preselectedItemId) {
-            document.getElementById('outboundItemId').value = preselectedItemId;
-            updateOutboundItemInfo();
+    return openTxModal('out', preselectedItemId);
+}
+
+function addTxModalRow(txType, preselectedItemId = null) {
+    const cfg = TX_MODAL_CONFIG[txType];
+    const tbody = document.getElementById(cfg.rowsId);
+    if (!tbody) return null;
+
+    const row = document.createElement('div');
+    row.className = 'tx-batch-row grid grid-cols-1 md:grid-cols-12 gap-2 p-3 items-start hover:bg-slate-50/60 transition-colors';
+    row.innerHTML = `
+        <div class="md:col-span-5 space-y-1">
+            <div class="relative flex items-center">
+                <input type="hidden" class="tx-row-item-id" value="">
+                <input type="text" class="tx-row-search-input w-full pl-2.5 pr-7 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:bg-white focus:outline-none ${cfg.focusRing}"
+                    placeholder="클릭 또는 품번/품명/규격 검색..."
+                    autocomplete="off"
+                    onfocus="openTxRowPicker('${txType}', this)"
+                    oninput="filterTxRowPicker('${txType}', this)"
+                    onkeydown="handleTxRowPickerKeydown(event, '${txType}', this)">
+                <button type="button" onclick="clearTxRowItem('${txType}', this)" class="tx-row-clear-btn hidden absolute right-2 text-slate-400 hover:text-rose-500 text-xs" title="품목 선택 초기화">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <p class="tx-row-hint text-[11px] text-slate-400 px-0.5">품목을 선택하면 현재고 및 단위가 표시됩니다.</p>
+        </div>
+        <div class="md:col-span-2">
+            <label class="md:hidden block text-[10px] font-semibold text-slate-500 mb-0.5">수량</label>
+            <input type="number" min="1" placeholder="수량" oninput="updateTxModalSummary('${txType}')"
+                class="tx-row-qty w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-right ${cfg.accentClass} focus:bg-white focus:outline-none ${cfg.focusRing}">
+        </div>
+        <div class="md:col-span-2">
+            <label class="md:hidden block text-[10px] font-semibold text-slate-500 mb-0.5">단가(원)</label>
+            <input type="number" min="0" placeholder="0" oninput="updateTxModalSummary('${txType}')"
+                class="tx-row-price w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-right focus:bg-white focus:outline-none ${cfg.focusRing}">
+        </div>
+        <div class="md:col-span-2">
+            <label class="md:hidden block text-[10px] font-semibold text-slate-500 mb-0.5">LOT 번호</label>
+            <input type="text" placeholder="LOT 번호"
+                class="tx-row-lot w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:bg-white focus:outline-none ${cfg.focusRing}">
+        </div>
+        <div class="md:col-span-1 flex items-center justify-end md:justify-center pt-1">
+            <button type="button" onclick="removeTxModalRow('${txType}', this)" class="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors" title="행 삭제">
+                <i class="fa-solid fa-trash-can text-xs"></i>
+            </button>
+        </div>
+    `;
+
+    tbody.appendChild(row);
+    if (preselectedItemId) {
+        applyItemToTxRow(txType, row, preselectedItemId, false);
+    }
+    updateTxModalSummary(txType);
+    return row;
+}
+
+function removeTxModalRow(txType, btn) {
+    const cfg = TX_MODAL_CONFIG[txType];
+    const tbody = document.getElementById(cfg.rowsId);
+    const row = btn.closest('.tx-batch-row');
+    if (!tbody || !row) return;
+
+    if (tbody.querySelectorAll('.tx-batch-row').length <= 1) {
+        clearTxRowItem(txType, row.querySelector('.tx-row-clear-btn'));
+        row.querySelector('.tx-row-qty').value = '';
+        row.querySelector('.tx-row-price').value = '';
+        row.querySelector('.tx-row-lot').value = '';
+        updateTxModalSummary(txType);
+        return;
+    }
+
+    row.remove();
+    hideTxPickerMenus();
+    updateTxModalSummary(txType);
+}
+
+function clearTxRowItem(txType, btn) {
+    const row = btn?.closest('.tx-batch-row');
+    if (!row) return;
+    row.querySelector('.tx-row-item-id').value = '';
+    const input = row.querySelector('.tx-row-search-input');
+    input.value = '';
+    input.readOnly = false;
+    input.classList.remove('bg-white', 'font-semibold', 'text-slate-800');
+    row.querySelector('.tx-row-clear-btn').classList.add('hidden');
+    row.querySelector('.tx-row-hint').innerHTML = '품목을 선택하면 현재고 및 단위가 표시됩니다.';
+    updateTxModalSummary(txType);
+    input.focus();
+}
+
+function applyItemToTxRow(txType, row, itemId, focusQty = true) {
+    const item = cachedItems.find(i => Number(i.id) === Number(itemId));
+    if (!item || !row) return;
+
+    row.querySelector('.tx-row-item-id').value = item.id;
+    const input = row.querySelector('.tx-row-search-input');
+    input.value = `[${item.item_code}] ${item.name}${item.spec ? ` (${item.spec})` : ''}`;
+    input.readOnly = true;
+    input.classList.add('bg-white', 'font-semibold', 'text-slate-800');
+    row.querySelector('.tx-row-clear-btn').classList.remove('hidden');
+
+    const priceInput = row.querySelector('.tx-row-price');
+    if (item.unit_price && !priceInput.value) {
+        priceInput.value = item.unit_price;
+    }
+
+    updateTxModalSummary(txType);
+    if (focusQty) {
+        row.querySelector('.tx-row-qty')?.focus();
+    }
+}
+
+function openTxRowPicker(txType, inputEl) {
+    if (inputEl.readOnly) return;
+    filterTxRowPicker(txType, inputEl);
+}
+
+function filterTxRowPicker(txType, inputEl) {
+    const row = inputEl.closest('.tx-batch-row');
+    const menu = document.getElementById('txRowPickerMenu');
+    if (!menu || !row) return;
+
+    const matches = findMatchingItems(inputEl.value, 40);
+    activeTxPickerContext = { txType, row, matches };
+
+    const rect = inputEl.getBoundingClientRect();
+    menu.style.left = `${Math.max(12, rect.left)}px`;
+    menu.style.top = `${Math.min(window.innerHeight - 260, rect.bottom + 4)}px`;
+    menu.style.width = `${Math.max(rect.width, 320)}px`;
+
+    if (matches.length === 0) {
+        menu.innerHTML = `<div class="px-3 py-3 text-xs text-slate-400 text-center">일치하는 품목이 없습니다.</div>`;
+    } else {
+        menu.innerHTML = matches.map(item => `
+            <button type="button" onclick="selectTxRowPickerItem(${item.id})" class="w-full text-left px-3 py-2 hover:bg-slate-50 text-xs transition-colors block">
+                ${renderItemPickerOptionHtml(item, txType)}
+            </button>
+        `).join('');
+    }
+    menu.classList.remove('hidden');
+}
+
+function selectTxRowPickerItem(itemId) {
+    if (!activeTxPickerContext) return;
+    const { txType, row } = activeTxPickerContext;
+    hideTxPickerMenus();
+    applyItemToTxRow(txType, row, itemId, true);
+}
+
+function handleTxRowPickerKeydown(e, txType, inputEl) {
+    if (e.key === 'Escape') {
+        hideTxPickerMenus();
+        return;
+    }
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        if (activeTxPickerContext && activeTxPickerContext.matches && activeTxPickerContext.matches.length > 0) {
+            selectTxRowPickerItem(activeTxPickerContext.matches[0].id);
+        }
+    }
+}
+
+function handleTxQuickSearch(txType, query) {
+    const cfg = TX_MODAL_CONFIG[txType];
+    const resultsEl = document.getElementById(cfg.searchResultsId);
+    if (!resultsEl) return;
+
+    const matches = findMatchingItems(query, 30);
+    if (matches.length === 0) {
+        resultsEl.innerHTML = `<div class="px-3 py-3 text-xs text-slate-400 text-center">일치하는 품목이 없습니다.</div>`;
+    } else {
+        resultsEl.innerHTML = matches.map(item => `
+            <button type="button" onclick="selectTxQuickSearchItem('${txType}', ${item.id})" class="w-full text-left px-3 py-2 hover:bg-slate-50 text-xs transition-colors block">
+                ${renderItemPickerOptionHtml(item, txType)}
+            </button>
+        `).join('');
+    }
+    resultsEl.classList.remove('hidden');
+}
+
+function handleTxQuickSearchKeydown(e, txType) {
+    if (e.key === 'Escape') {
+        hideTxPickerMenus();
+        return;
+    }
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        const cfg = TX_MODAL_CONFIG[txType];
+        const query = document.getElementById(cfg.searchId)?.value || '';
+        const matches = findMatchingItems(query, 1);
+        if (matches.length > 0) {
+            selectTxQuickSearchItem(txType, matches[0].id);
+        }
+    }
+}
+
+function selectTxQuickSearchItem(txType, itemId) {
+    const cfg = TX_MODAL_CONFIG[txType];
+    const tbody = document.getElementById(cfg.rowsId);
+    const searchInput = document.getElementById(cfg.searchId);
+    if (!tbody) return;
+
+    // Reuse first empty row if available, otherwise append a new row
+    let targetRow = Array.from(tbody.querySelectorAll('.tx-batch-row')).find(r => !r.querySelector('.tx-row-item-id').value);
+    if (!targetRow) {
+        targetRow = addTxModalRow(txType, null);
+    }
+    applyItemToTxRow(txType, targetRow, itemId, true);
+
+    if (searchInput) searchInput.value = '';
+    hideTxPickerMenus();
+}
+
+function updateTxModalSummary(txType) {
+    const cfg = TX_MODAL_CONFIG[txType];
+    const tbody = document.getElementById(cfg.rowsId);
+    const summaryEl = document.getElementById(cfg.summaryId);
+    const submitBtn = document.getElementById(cfg.submitBtnId);
+    if (!tbody) return;
+
+    const rows = Array.from(tbody.querySelectorAll('.tx-batch-row'));
+    const cumulativeOutByItem = new Map();
+
+    // Pre-sum outbound quantities per item across rows
+    rows.forEach(row => {
+        const itemId = Number(row.querySelector('.tx-row-item-id').value);
+        const qty = parseInt(row.querySelector('.tx-row-qty').value, 10) || 0;
+        if (itemId && qty > 0) {
+            cumulativeOutByItem.set(itemId, (cumulativeOutByItem.get(itemId) || 0) + qty);
         }
     });
-    openModal('outboundModal');
+
+    let validRows = 0;
+    let totalQty = 0;
+    let totalAmount = 0;
+
+    rows.forEach(row => {
+        const itemId = Number(row.querySelector('.tx-row-item-id').value);
+        const qty = parseInt(row.querySelector('.tx-row-qty').value, 10) || 0;
+        const price = parseInt(row.querySelector('.tx-row-price').value, 10) || 0;
+        const hintEl = row.querySelector('.tx-row-hint');
+
+        if (itemId) {
+            const item = cachedItems.find(i => Number(i.id) === itemId);
+            if (item && hintEl) {
+                const stock = Number(item.current_stock || 0);
+                const requestedTotal = cumulativeOutByItem.get(itemId) || 0;
+                const isShortage = txType === 'out' && requestedTotal > stock;
+                const stockText = txType === 'out'
+                    ? `출고 가능: <strong class="${isShortage ? 'text-rose-600' : 'text-rose-700'}">${stock.toLocaleString()} ${escapeHtml(item.unit || 'EA')}</strong>`
+                    : `현재고: <strong class="text-teal-700">${stock.toLocaleString()} ${escapeHtml(item.unit || 'EA')}</strong>`;
+                const shortageWarn = isShortage ? ` <span class="text-rose-600 font-bold">(재고 초과: 총 ${requestedTotal.toLocaleString()} 요청)</span>` : '';
+                hintEl.innerHTML = `${stockText} | 위치: <strong>${escapeHtml(item.location || '-')}</strong>${shortageWarn}`;
+            }
+            if (qty > 0) {
+                validRows += 1;
+                totalQty += qty;
+                totalAmount += qty * price;
+            }
+        }
+    });
+
+    if (summaryEl) {
+        summaryEl.innerHTML = `등록 품목 <b class="${cfg.accentClass}">${validRows}건</b> | 총 수량 <b class="text-slate-800">${totalQty.toLocaleString()}개</b> | 예상 금액 <b class="text-slate-800">₩${totalAmount.toLocaleString()}</b>`;
+    }
+    if (submitBtn) {
+        submitBtn.innerText = validRows > 1 ? `${validRows}건 일괄 ${cfg.submitActionLabel}` : cfg.submitActionLabel;
+    }
 }
 
-async function submitInboundForm(e) {
+async function submitTxBatchForm(e, txType) {
     e.preventDefault();
-    const itemId = parseInt(document.getElementById('inboundItemId').value);
-    const qty = parseInt(document.getElementById('inboundQuantity').value);
+    const cfg = TX_MODAL_CONFIG[txType];
+    const tbody = document.getElementById(cfg.rowsId);
+    if (!tbody) return;
 
-    if (!itemId || !qty) return;
+    const subType = document.getElementById(cfg.subTypeId).value;
+    const companyName = document.getElementById(cfg.companyId).value.trim();
+    const worker = document.getElementById(cfg.workerId).value.trim();
+    const note = document.getElementById(cfg.noteId).value.trim();
 
-    const data = {
-        item_id: itemId,
-        tx_type: 'in',
-        sub_type: document.getElementById('inboundSubType').value,
-        quantity: qty,
-        unit_price: parseInt(document.getElementById('inboundUnitPrice').value) || 0,
-        lot_number: document.getElementById('inboundLot').value.trim(),
-        company_name: document.getElementById('inboundCompany').value.trim(),
-        worker: document.getElementById('inboundWorker').value.trim(),
-        note: document.getElementById('inboundNote').value.trim()
-    };
+    const rows = Array.from(tbody.querySelectorAll('.tx-batch-row'));
+    const payloadItems = [];
+
+    for (let idx = 0; idx < rows.length; idx++) {
+        const row = rows[idx];
+        const itemId = parseInt(row.querySelector('.tx-row-item-id').value, 10);
+        const qtyRaw = row.querySelector('.tx-row-qty').value;
+        const qty = parseInt(qtyRaw, 10) || 0;
+        const unitPrice = parseInt(row.querySelector('.tx-row-price').value, 10) || 0;
+        const lot = row.querySelector('.tx-row-lot').value.trim();
+
+        const hasAnyInput = Boolean(itemId || qtyRaw || lot);
+        if (!hasAnyInput) continue;
+
+        if (!itemId) {
+            Swal.fire('품목 선택 필요', `${idx + 1}번째 행의 품목을 선택해주세요.`, 'warning');
+            row.querySelector('.tx-row-search-input')?.focus();
+            return;
+        }
+        if (qty <= 0) {
+            Swal.fire('수량 입력 필요', `${idx + 1}번째 행의 ${cfg.label} 수량을 1 이상 입력해주세요.`, 'warning');
+            row.querySelector('.tx-row-qty')?.focus();
+            return;
+        }
+
+        payloadItems.push({
+            item_id: itemId,
+            tx_type: txType,
+            sub_type: subType,
+            quantity: qty,
+            unit_price: unitPrice,
+            lot_number: lot,
+            company_name: companyName,
+            worker: worker,
+            note: note
+        });
+    }
+
+    if (payloadItems.length === 0) {
+        Swal.fire('입력 확인', `${cfg.label} 처리할 품목을 1개 이상 선택하고 수량을 입력해주세요.`, 'warning');
+        return;
+    }
 
     try {
-        await apiRequest('/api/transactions', {
+        const { data: res } = await apiRequest('/api/transactions/bulk', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(data)
+            body: JSON.stringify({ items: payloadItems })
         });
 
-        closeModal('inboundModal');
+        closeModal(cfg.modalId);
         Swal.fire({
             icon: 'success',
-            title: '입고 완료',
-            text: `수량 ${qty.toLocaleString()}개가 정상 입고 처리되었습니다.`,
-            timer: 1500,
+            title: payloadItems.length > 1 ? `일괄 ${cfg.label} 완료` : `${cfg.label} 완료`,
+            text: res?.message || `총 ${payloadItems.length}건이 정상 ${cfg.label} 처리되었습니다.`,
+            timer: 1800,
             showConfirmButton: false
         });
 
+        preloadItemOptions();
         if (currentActiveTab === 'dashboard') loadDashboard();
         if (currentActiveTab === 'items') loadItems();
         if (currentActiveTab === 'transactions') loadTransactions();
     } catch (err) {
-        Swal.fire('입고 오류', err.message, 'error');
+        Swal.fire(`${cfg.label} 오류`, err.message, 'error');
     }
 }
 
-async function submitOutboundForm(e) {
-    e.preventDefault();
-    const itemId = parseInt(document.getElementById('outboundItemId').value);
-    const qty = parseInt(document.getElementById('outboundQuantity').value);
+function submitInboundForm(e) {
+    return submitTxBatchForm(e, 'in');
+}
 
-    if (!itemId || !qty) return;
-
-    const data = {
-        item_id: itemId,
-        tx_type: 'out',
-        sub_type: document.getElementById('outboundSubType').value,
-        quantity: qty,
-        unit_price: parseInt(document.getElementById('outboundUnitPrice').value) || 0,
-        lot_number: document.getElementById('outboundLot').value.trim(),
-        company_name: document.getElementById('outboundCompany').value.trim(),
-        worker: document.getElementById('outboundWorker').value.trim(),
-        note: document.getElementById('outboundNote').value.trim()
-    };
-
-    try {
-        await apiRequest('/api/transactions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(data)
-        });
-
-        closeModal('outboundModal');
-        Swal.fire({
-            icon: 'success',
-            title: '출고 완료',
-            text: `수량 ${qty.toLocaleString()}개가 정상 출고 처리되었습니다.`,
-            timer: 1500,
-            showConfirmButton: false
-        });
-
-        if (currentActiveTab === 'dashboard') loadDashboard();
-        if (currentActiveTab === 'items') loadItems();
-        if (currentActiveTab === 'transactions') loadTransactions();
-    } catch (err) {
-        Swal.fire('출고 오류', err.message, 'error');
-    }
+function submitOutboundForm(e) {
+    return submitTxBatchForm(e, 'out');
 }
 
 async function loadTransactions() {

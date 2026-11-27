@@ -128,6 +128,9 @@ class TransactionBase(BaseModel):
 class TransactionCreate(TransactionBase):
     pass
 
+class TransactionBatchRequest(BaseModel):
+    items: List[TransactionCreate]
+
 class TransactionUpdate(BaseModel):
     quantity: Optional[int] = None
     sub_type: Optional[str] = None
@@ -752,6 +755,62 @@ def create_transaction(tx: TransactionCreate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(db_tx)
     return {"message": "정상적으로 등록되었습니다.", "id": db_tx.id, "current_stock": item.current_stock}
+
+@app.post("/api/transactions/bulk")
+def create_transactions_bulk(batch: TransactionBatchRequest, db: Session = Depends(get_db)):
+    if not batch.items:
+        raise HTTPException(status_code=400, detail="등록할 입출고 품목이 없습니다.")
+
+    item_ids = list({tx.item_id for tx in batch.items})
+    items_db = db.query(models.Item).filter(models.Item.id.in_(item_ids)).all()
+    item_map = {i.id: i for i in items_db}
+
+    # Atomic pre-validation across all rows (tracking cumulative outbound per item)
+    projected_stocks = {i.id: (i.current_stock or 0) for i in items_db}
+    for idx, tx in enumerate(batch.items, start=1):
+        item = item_map.get(tx.item_id)
+        if not item:
+            raise HTTPException(status_code=404, detail=f"{idx}번째 행의 품목(ID: {tx.item_id})을 찾을 수 없습니다.")
+        if tx.quantity <= 0:
+            raise HTTPException(status_code=400, detail=f"[{item.name}] 수량은 1 이상이어야 합니다.")
+        if tx.tx_type == "out":
+            if projected_stocks[item.id] < tx.quantity:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"[{item.name}] 출고 가능 재고가 부족합니다. (가용 재고: {projected_stocks[item.id]}{item.unit or 'EA'}, 추가 요청: {tx.quantity}{item.unit or 'EA'})"
+                )
+            projected_stocks[item.id] -= tx.quantity
+        elif tx.tx_type == "in":
+            projected_stocks[item.id] += tx.quantity
+        else:
+            raise HTTPException(status_code=400, detail="유효하지 않은 거래 유형입니다. (in 또는 out만 허용)")
+
+    now = datetime.utcnow()
+    total_qty = 0
+    for tx in batch.items:
+        item = item_map[tx.item_id]
+        item.current_stock = projected_stocks[item.id]
+        total_qty += tx.quantity
+        db_tx = models.Transaction(
+            item_id=tx.item_id,
+            tx_type=tx.tx_type,
+            sub_type=tx.sub_type or ("일반입고" if tx.tx_type == "in" else "일반출고"),
+            quantity=tx.quantity,
+            unit_price=tx.unit_price if tx.unit_price else (item.unit_price or 0),
+            worker=tx.worker or "",
+            lot_number=tx.lot_number or "",
+            company_name=tx.company_name or "",
+            timestamp=now,
+            note=tx.note or ""
+        )
+        db.add(db_tx)
+
+    db.commit()
+    return {
+        "count": len(batch.items),
+        "total_quantity": total_qty,
+        "message": f"총 {len(batch.items)}건 (합계 {total_qty:,}개)이 정상 일괄 처리되었습니다."
+    }
 
 @app.put("/api/transactions/{tx_id}")
 def update_transaction(tx_id: int, tx_update: TransactionUpdate, db: Session = Depends(get_db)):
