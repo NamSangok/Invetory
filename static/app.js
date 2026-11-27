@@ -163,6 +163,18 @@ const storageService = {
         this.saveData(data);
     },
 
+    deleteItemsBulk(ids) {
+        const idSet = new Set((ids || []).map(id => Number(id)));
+        const data = this.getData();
+        const prevCount = (data.items || []).length;
+        data.items = (data.items || []).filter(i => !idSet.has(Number(i.id)));
+        data.transactions = (data.transactions || []).filter(t => !idSet.has(Number(t.item_id)));
+        data.boms = (data.boms || []).filter(b => !idSet.has(Number(b.product_id)) && !idSet.has(Number(b.part_id)));
+        this.saveData(data);
+        const deletedCount = prevCount - data.items.length;
+        return { deleted: deletedCount, message: `${deletedCount}개 품목과 관련 데이터가 삭제되었습니다.` };
+    },
+
     getTransactions(filter = {}) {
         const data = this.getData();
         let list = (data.transactions || []).map(t => {
@@ -634,6 +646,10 @@ function resolveOfflineApi(url, options = {}) {
     if (path === '/api/items/bulk' && method === 'POST') {
         const body = JSON.parse(options.body);
         return storageService.saveItemsBulk(body);
+    }
+    if (path === '/api/items/bulk-delete' && method === 'POST') {
+        const body = JSON.parse(options.body);
+        return storageService.deleteItemsBulk(body.ids || []);
     }
     if (path.startsWith('/api/items/')) {
         const id = path.split('/')[3];
@@ -1119,6 +1135,71 @@ function filterLowStockView() {
 // 2. 품목 관리
 // ==============================================================================
 
+let selectedItemIds = new Set();
+
+function updateItemSelectionUI() {
+    const btn = document.getElementById('bulk-delete-items-btn');
+    const label = document.getElementById('bulk-delete-items-label');
+    const selectAllCheckbox = document.getElementById('select-all-items');
+    const count = selectedItemIds.size;
+
+    if (btn && label) {
+        if (count > 0) {
+            btn.disabled = false;
+            btn.className = 'px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-semibold shadow-xs flex items-center space-x-1.5 transition-all cursor-pointer';
+            label.innerText = `선택 삭제 (${count}건)`;
+        } else {
+            btn.disabled = true;
+            btn.className = 'px-3.5 py-2 bg-rose-50 text-rose-400 border border-rose-200 rounded-xl text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-not-allowed';
+            label.innerText = '선택 삭제';
+        }
+    }
+
+    if (selectAllCheckbox) {
+        const totalVisible = cachedItems.length;
+        if (totalVisible === 0 || count === 0) {
+            selectAllCheckbox.checked = false;
+            selectAllCheckbox.indeterminate = false;
+        } else if (count >= totalVisible && cachedItems.every(i => selectedItemIds.has(Number(i.id)))) {
+            selectAllCheckbox.checked = true;
+            selectAllCheckbox.indeterminate = false;
+        } else {
+            selectAllCheckbox.checked = false;
+            selectAllCheckbox.indeterminate = true;
+        }
+    }
+}
+
+function toggleItemSelection(id, checked) {
+    const numId = Number(id);
+    if (checked) {
+        selectedItemIds.add(numId);
+    } else {
+        selectedItemIds.delete(numId);
+    }
+    const row = document.getElementById(`item-row-${numId}`);
+    if (row) {
+        row.classList.toggle('bg-rose-50/40', checked);
+    }
+    updateItemSelectionUI();
+}
+
+function toggleSelectAllItems(checked) {
+    if (checked) {
+        cachedItems.forEach(item => selectedItemIds.add(Number(item.id)));
+    } else {
+        selectedItemIds.clear();
+    }
+    document.querySelectorAll('.item-row-checkbox').forEach(cb => {
+        cb.checked = checked;
+        const row = cb.closest('tr');
+        if (row) {
+            row.classList.toggle('bg-rose-50/40', checked);
+        }
+    });
+    updateItemSelectionUI();
+}
+
 async function loadItems() {
     const search = document.getElementById('item-search-input')?.value || '';
     const category = document.getElementById('item-category-filter')?.value || '';
@@ -1133,11 +1214,16 @@ async function loadItems() {
         const { data: items } = await apiRequest(url);
         cachedItems = items || [];
 
+        // Prune selections so only currently visible items remain selected
+        const visibleIdSet = new Set(cachedItems.map(i => Number(i.id)));
+        selectedItemIds = new Set([...selectedItemIds].filter(id => visibleIdSet.has(id)));
+
         const tableBody = document.getElementById('items-table-body');
         document.getElementById('item-filtered-count').innerText = cachedItems.length.toLocaleString();
 
         if (cachedItems.length === 0) {
-            tableBody.innerHTML = `<tr><td colspan="12" class="py-12 text-center text-slate-400">조건에 일치하는 품목이 없습니다.</td></tr>`;
+            tableBody.innerHTML = `<tr><td colspan="13" class="py-12 text-center text-slate-400">조건에 일치하는 품목이 없습니다.</td></tr>`;
+            updateItemSelectionUI();
             return;
         }
 
@@ -1146,6 +1232,7 @@ async function loadItems() {
             const isPart = item.item_type === 'part';
             const isOutOfStock = item.current_stock === 0;
             const isLowStock = item.safety_stock > 0 && item.current_stock < item.safety_stock;
+            const isChecked = selectedItemIds.has(Number(item.id));
 
             let statusBadge = '';
             if (isOutOfStock) {
@@ -1157,7 +1244,10 @@ async function loadItems() {
             }
 
             html += `
-                <tr class="hover:bg-slate-50/80 transition-colors">
+                <tr id="item-row-${item.id}" class="hover:bg-slate-50/80 transition-colors ${isChecked ? 'bg-rose-50/40' : ''}">
+                    <td class="py-3 px-3 text-center">
+                        <input type="checkbox" class="item-row-checkbox w-4 h-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500 cursor-pointer" data-id="${item.id}" ${isChecked ? 'checked' : ''} onchange="toggleItemSelection(${item.id}, this.checked)">
+                    </td>
                     <td class="py-3 px-4 font-mono font-bold text-teal-700">${item.item_code}</td>
                     <td class="py-3 px-4">
                         <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${isPart ? 'bg-indigo-50 text-indigo-700 border border-indigo-200' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'}">
@@ -1199,6 +1289,7 @@ async function loadItems() {
         });
         tableBody.innerHTML = html;
         document.getElementById('item-total-master-count').innerText = cachedItems.length;
+        updateItemSelectionUI();
 
     } catch (err) {
         console.error('loadItems error:', err);
@@ -1343,9 +1434,55 @@ async function deleteItem(id, name) {
     if (result.isConfirmed) {
         try {
             await apiRequest(`/api/items/${id}`, { method: 'DELETE' });
+            selectedItemIds.delete(Number(id));
             Swal.fire('삭제 완료', '품목이 삭제되었습니다.', 'success');
             loadItems();
             preloadItemOptions();
+        } catch (err) {
+            Swal.fire('오류', err.message, 'error');
+        }
+    }
+}
+
+async function deleteSelectedItems() {
+    const ids = [...selectedItemIds];
+    if (ids.length === 0) return;
+
+    const selectedItems = cachedItems.filter(i => selectedItemIds.has(Number(i.id)));
+    const previewNames = selectedItems.slice(0, 5).map(i => `• [${i.item_code}] ${i.name}`).join('<br>');
+    const extraMsg = selectedItems.length > 5 ? `<br><span class="text-slate-500">...외 ${selectedItems.length - 5}개 품목</span>` : '';
+
+    const result = await Swal.fire({
+        title: `선택 품목 일괄 삭제 (${ids.length}건)`,
+        html: `
+            <div class="text-left text-xs space-y-2 mt-1">
+                <p class="font-semibold text-slate-700">선택한 <strong class="text-rose-600">${ids.length}개</strong> 품목을 일괄 삭제하시겠습니까?</p>
+                <div class="p-2.5 bg-slate-50 border border-slate-200 rounded-lg max-h-32 overflow-y-auto text-slate-600 leading-relaxed">
+                    ${previewNames}${extraMsg}
+                </div>
+                <p class="text-rose-500 font-medium">※ 관련된 모든 입출고 이력 및 BOM 구성도 함께 삭제되며 복구할 수 없습니다.</p>
+            </div>
+        `,
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#e11d48',
+        cancelButtonColor: '#64748b',
+        confirmButtonText: `${ids.length}건 일괄 삭제`,
+        cancelButtonText: '취소'
+    });
+
+    if (result.isConfirmed) {
+        try {
+            const { data } = await apiRequest('/api/items/bulk-delete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids })
+            });
+            selectedItemIds.clear();
+            Swal.fire('일괄 삭제 완료', data?.message || `${ids.length}개 품목이 삭제되었습니다.`, 'success');
+            loadItems();
+            preloadItemOptions();
+            if (currentActiveTab === 'dashboard') loadDashboard();
         } catch (err) {
             Swal.fire('오류', err.message, 'error');
         }

@@ -111,6 +111,9 @@ class BulkResponse(BaseModel):
     failed: int
     errors: List[str]
 
+class BulkDeleteRequest(BaseModel):
+    ids: List[int]
+
 class TransactionBase(BaseModel):
     item_id: int
     tx_type: str  # 'in' or 'out'
@@ -468,6 +471,21 @@ def update_item(item_id: int, item_update: ItemUpdate, db: Session = Depends(get
     db.commit()
     db.refresh(db_item)
     return db_item
+
+@app.post("/api/items/bulk-delete")
+def delete_items_bulk(req: BulkDeleteRequest, db: Session = Depends(get_db)):
+    if not req.ids:
+        return {"deleted": 0, "message": "삭제할 품목이 선택되지 않았습니다."}
+
+    target_ids = list(set(req.ids))
+    # Delete associated transactions and BOM items first
+    db.query(models.Transaction).filter(models.Transaction.item_id.in_(target_ids)).delete(synchronize_session=False)
+    db.query(models.BOMItem).filter(
+        or_(models.BOMItem.product_id.in_(target_ids), models.BOMItem.part_id.in_(target_ids))
+    ).delete(synchronize_session=False)
+    deleted_count = db.query(models.Item).filter(models.Item.id.in_(target_ids)).delete(synchronize_session=False)
+    db.commit()
+    return {"deleted": deleted_count, "message": f"{deleted_count}개 품목과 관련 데이터가 삭제되었습니다."}
 
 @app.delete("/api/items/{item_id}")
 def delete_item(item_id: int, db: Session = Depends(get_db)):

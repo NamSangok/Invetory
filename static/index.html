@@ -377,6 +377,10 @@
 
                         <!-- Action Buttons -->
                         <div class="flex flex-wrap items-center gap-2">
+                            <button id="bulk-delete-items-btn" onclick="deleteSelectedItems()" disabled class="px-3.5 py-2 bg-rose-50 text-rose-400 border border-rose-200 rounded-xl text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-not-allowed">
+                                <i class="fa-solid fa-trash-can"></i>
+                                <span id="bulk-delete-items-label">선택 삭제</span>
+                            </button>
                             <button onclick="openItemModal()" class="px-3.5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-xl text-xs font-semibold shadow-xs flex items-center space-x-1.5 transition-all">
                                 <i class="fa-solid fa-plus"></i>
                                 <span>신규 품목 등록</span>
@@ -421,6 +425,9 @@
                         <table class="w-full text-left text-xs text-slate-700 whitespace-nowrap">
                             <thead class="bg-slate-50/80 text-slate-500 font-semibold border-b border-slate-200">
                                 <tr>
+                                    <th class="py-3 px-3 w-10 text-center">
+                                        <input type="checkbox" id="select-all-items" onchange="toggleSelectAllItems(this.checked)" class="w-4 h-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500 cursor-pointer" title="현재 목록 전체 선택/해제">
+                                    </th>
                                     <th class="py-3 px-4">품목코드</th>
                                     <th class="py-3 px-4">구분</th>
                                     <th class="py-3 px-4">카테고리</th>
@@ -437,7 +444,7 @@
                             </thead>
                             <tbody id="items-table-body" class="divide-y divide-slate-100">
                                 <tr>
-                                    <td colspan="12" class="py-12 text-center text-slate-400">품목 데이터를 불러오는 중...</td>
+                                    <td colspan="13" class="py-12 text-center text-slate-400">품목 데이터를 불러오는 중...</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -1319,6 +1326,6 @@
 
     <!-- Application Scripts -->
     <script src="default-data.js"></script>
-    <script src="app.js"></script>
+    <script src="app.js?v=20261127"></script>
 </body>
 </html>
