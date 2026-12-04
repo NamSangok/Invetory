@@ -316,6 +316,12 @@ def get_items(
     if low_stock_only:
         items = [i for i in items if i.safety_stock > 0 and i.current_stock < i.safety_stock]
 
+    bom_counts = dict(
+        db.query(models.BOMItem.product_id, func.count(models.BOMItem.id))
+        .group_by(models.BOMItem.product_id)
+        .all()
+    )
+
     return [
         {
             "id": i.id,
@@ -329,7 +335,8 @@ def get_items(
             "unit_price": i.unit_price or 0,
             "current_stock": i.current_stock or 0,
             "safety_stock": i.safety_stock or 0,
-            "note": i.note or ""
+            "note": i.note or "",
+            "bom_count": bom_counts.get(i.id, 0)
         }
         for i in items
     ]

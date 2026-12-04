@@ -72,7 +72,16 @@ const storageService = {
             list = list.filter(i => i.safety_stock > 0 && i.current_stock < i.safety_stock);
         }
 
-        return list;
+        const bomCounts = {};
+        (data.boms || []).forEach(b => {
+            const pid = Number(b.product_id);
+            bomCounts[pid] = (bomCounts[pid] || 0) + 1;
+        });
+
+        return list.map(i => ({
+            ...i,
+            bom_count: bomCounts[Number(i.id)] || 0
+        }));
     },
 
     getItem(id) {
@@ -2261,16 +2270,59 @@ async function cancelTransaction(txId) {
 // ==============================================================================
 
 let allProductsList = [];
+let currentBOMStatusFilter = 'all'; // 'all' | 'configured' | 'unconfigured'
+
+function updateBOMStatusCounts() {
+    const total = allProductsList.length;
+    const configured = allProductsList.filter(p => (p.bom_count || 0) > 0).length;
+    const unconfigured = total - configured;
+
+    const allEl = document.getElementById('bom-count-all');
+    const confEl = document.getElementById('bom-count-configured');
+    const unconfEl = document.getElementById('bom-count-unconfigured');
+    if (allEl) allEl.innerText = total;
+    if (confEl) confEl.innerText = configured;
+    if (unconfEl) unconfEl.innerText = unconfigured;
+
+    const countEl = document.getElementById('bom-product-count');
+    if (countEl) countEl.innerText = `총 ${total}개 (완료 ${configured} / 비완료 ${unconfigured})`;
+}
+
+function setBOMStatusFilter(status) {
+    currentBOMStatusFilter = status;
+    const map = {
+        all: 'bom-filter-all',
+        configured: 'bom-filter-configured',
+        unconfigured: 'bom-filter-unconfigured'
+    };
+    Object.entries(map).forEach(([key, id]) => {
+        const btn = document.getElementById(id);
+        if (!btn) return;
+        const active = key === status;
+        if (key === 'all') {
+            btn.className = active
+                ? 'px-2 py-1.5 rounded-lg text-[11px] font-bold bg-white text-slate-800 shadow-xs transition-all'
+                : 'px-2 py-1.5 rounded-lg text-[11px] font-medium text-slate-600 hover:bg-white/60 transition-all';
+        } else if (key === 'configured') {
+            btn.className = active
+                ? 'px-2 py-1.5 rounded-lg text-[11px] font-bold bg-white text-emerald-700 shadow-xs transition-all'
+                : 'px-2 py-1.5 rounded-lg text-[11px] font-medium text-emerald-700 hover:bg-white/60 transition-all';
+        } else {
+            btn.className = active
+                ? 'px-2 py-1.5 rounded-lg text-[11px] font-bold bg-white text-amber-700 shadow-xs transition-all'
+                : 'px-2 py-1.5 rounded-lg text-[11px] font-medium text-amber-700 hover:bg-white/60 transition-all';
+        }
+    });
+    filterBOMProductList();
+}
 
 async function loadProductionTab() {
     try {
         const { data: products } = await apiRequest('/api/items?item_type=product');
         allProductsList = products || [];
 
-        const countEl = document.getElementById('bom-product-count');
-        if (countEl) countEl.innerText = `총 ${allProductsList.length}개`;
-
-        renderBOMProductList(allProductsList);
+        updateBOMStatusCounts();
+        filterBOMProductList();
 
         if (allProductsList.length > 0 && !selectedBOMProductId) {
             selectProductForBOM(allProductsList[0].id);
@@ -2287,21 +2339,30 @@ function renderBOMProductList(products) {
     if (!container) return;
 
     if (products.length === 0) {
-        container.innerHTML = `<div class="p-4 text-center text-xs text-slate-400">등록된 완제품이 없습니다.</div>`;
+        container.innerHTML = `<div class="p-4 text-center text-xs text-slate-400">조건에 해당하는 완제품이 없습니다.</div>`;
         return;
     }
 
     let html = '';
     products.forEach(p => {
         const isSelected = p.id === selectedBOMProductId;
+        const bomCount = Number(p.bom_count || 0);
+        const isConfigured = bomCount > 0;
+        const bomBadge = isConfigured
+            ? `<span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700 border border-emerald-200 shrink-0"><i class="fa-solid fa-circle-check mr-0.5"></i>완료 (${bomCount}종)</span>`
+            : `<span class="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200 shrink-0">비완료</span>`;
+
         html += `
             <button onclick="selectProductForBOM(${p.id})" class="w-full text-left p-3 rounded-xl border transition-all ${isSelected ? 'bg-teal-50/80 border-teal-500 shadow-xs' : 'bg-white border-slate-200/80 hover:bg-slate-50'}">
-                <div class="flex items-center justify-between mb-1">
-                    <span class="text-[11px] font-bold font-mono text-teal-700">${p.item_code}</span>
-                    <span class="text-[11px] text-slate-500 font-semibold">재고: ${p.current_stock} ${p.unit}</span>
+                <div class="flex items-center justify-between gap-2 mb-1">
+                    <span class="text-[11px] font-bold font-mono text-teal-700 truncate">${escapeHtml(p.item_code)}</span>
+                    ${bomBadge}
                 </div>
-                <h4 class="text-xs font-bold text-slate-900 truncate">${p.name}</h4>
-                <p class="text-[11px] text-slate-500 truncate">${p.spec || '-'}</p>
+                <div class="flex items-center justify-between gap-2">
+                    <h4 class="text-xs font-bold text-slate-900 truncate">${escapeHtml(p.name)}</h4>
+                    <span class="text-[11px] text-slate-500 font-semibold shrink-0">재고: ${p.current_stock} ${escapeHtml(p.unit)}</span>
+                </div>
+                <p class="text-[11px] text-slate-500 truncate mt-0.5">${escapeHtml(p.spec || '-')}</p>
             </button>
         `;
     });
@@ -2309,14 +2370,22 @@ function renderBOMProductList(products) {
 }
 
 function filterBOMProductList() {
-    const q = document.getElementById('bom-search-input')?.value.toLowerCase() || '';
-    const filtered = allProductsList.filter(p => p.name.toLowerCase().includes(q) || (p.item_code && p.item_code.toLowerCase().includes(q)) || (p.spec && p.spec.toLowerCase().includes(q)));
+    const q = (document.getElementById('bom-search-input')?.value || '').toLowerCase();
+    const filtered = allProductsList.filter(p => {
+        const bomCount = Number(p.bom_count || 0);
+        if (currentBOMStatusFilter === 'configured' && bomCount === 0) return false;
+        if (currentBOMStatusFilter === 'unconfigured' && bomCount > 0) return false;
+        if (!q) return true;
+        return (p.name && p.name.toLowerCase().includes(q)) ||
+               (p.item_code && p.item_code.toLowerCase().includes(q)) ||
+               (p.spec && p.spec.toLowerCase().includes(q));
+    });
     renderBOMProductList(filtered);
 }
 
 async function selectProductForBOM(productId) {
     selectedBOMProductId = productId;
-    renderBOMProductList(allProductsList);
+    filterBOMProductList();
 
     try {
         const { data: item } = await apiRequest(`/api/items/${productId}`);
@@ -2327,6 +2396,25 @@ async function selectProductForBOM(productId) {
 
         const { data: bomList } = await apiRequest(`/api/bom/${productId}`);
         currentBOMData = bomList || [];
+
+        // Keep local product bom_count & counts in sync
+        const prodEntry = allProductsList.find(p => Number(p.id) === Number(productId));
+        if (prodEntry && Number(prodEntry.bom_count || 0) !== currentBOMData.length) {
+            prodEntry.bom_count = currentBOMData.length;
+            updateBOMStatusCounts();
+            filterBOMProductList();
+        }
+
+        const statusBadge = document.getElementById('bom-detail-status-badge');
+        if (statusBadge) {
+            if (currentBOMData.length > 0) {
+                statusBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700 border border-emerald-200';
+                statusBadge.innerHTML = `<i class="fa-solid fa-circle-check mr-0.5"></i>BOM 구성 완료 (${currentBOMData.length}종)`;
+            } else {
+                statusBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200';
+                statusBadge.innerText = 'BOM 구성 비완료';
+            }
+        }
 
         const tableBody = document.getElementById('bom-parts-table-body');
         if (currentBOMData.length === 0) {

@@ -567,9 +567,21 @@
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
                     <!-- Left: Finished Goods Selector -->
                     <div class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs flex flex-col">
-                        <div class="flex items-center justify-between mb-4">
+                        <div class="flex items-center justify-between mb-3">
                             <h3 class="text-sm font-bold text-slate-800">완제품 목록</h3>
                             <span class="text-xs text-slate-400" id="bom-product-count">총 0개</span>
+                        </div>
+                        <!-- BOM Configuration Status Filter -->
+                        <div class="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-xl mb-3">
+                            <button type="button" onclick="setBOMStatusFilter('all')" id="bom-filter-all" class="px-2 py-1.5 rounded-lg text-[11px] font-bold bg-white text-slate-800 shadow-xs transition-all">
+                                전체 <span id="bom-count-all" class="text-slate-400 font-semibold">0</span>
+                            </button>
+                            <button type="button" onclick="setBOMStatusFilter('configured')" id="bom-filter-configured" class="px-2 py-1.5 rounded-lg text-[11px] font-medium text-emerald-700 hover:bg-white/60 transition-all">
+                                완료 <span id="bom-count-configured" class="font-bold">0</span>
+                            </button>
+                            <button type="button" onclick="setBOMStatusFilter('unconfigured')" id="bom-filter-unconfigured" class="px-2 py-1.5 rounded-lg text-[11px] font-medium text-amber-700 hover:bg-white/60 transition-all">
+                                비완료 <span id="bom-count-unconfigured" class="font-bold">0</span>
+                            </button>
                         </div>
                         <input type="text" id="bom-search-input" onkeyup="filterBOMProductList()" placeholder="완제품 검색..." class="w-full mb-3 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white">
                         <div class="flex-1 overflow-y-auto max-h-[500px] space-y-1.5 pr-1" id="bom-product-list">
@@ -581,7 +593,10 @@
                     <div class="lg:col-span-2 bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs flex flex-col">
                         <div class="flex items-center justify-between mb-4 pb-3 border-b border-slate-100">
                             <div>
-                                <span class="text-[11px] text-teal-600 font-bold uppercase tracking-wider" id="bom-detail-code">PRD-0001</span>
+                                <div class="flex items-center space-x-2 mb-0.5">
+                                    <span class="text-[11px] text-teal-600 font-bold uppercase tracking-wider" id="bom-detail-code">PRD-0001</span>
+                                    <span id="bom-detail-status-badge" class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-500">대기</span>
+                                </div>
                                 <h3 class="text-lg font-bold text-slate-800" id="bom-detail-name">완제품을 선택해주세요</h3>
                                 <p class="text-xs text-slate-500" id="bom-detail-spec">규격: - | 현재고: 0 EA</p>
                             </div>
@@ -1347,6 +1362,6 @@
 
     <!-- Application Scripts -->
     <script src="default-data.js"></script>
-    <script src="app.js?v=20261204"></script>
+    <script src="app.js?v=20261204_2"></script>
 </body>
 </html>
