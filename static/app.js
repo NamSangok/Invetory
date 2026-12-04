@@ -2986,16 +2986,15 @@ async function processExcelUpload() {
                 throw new Error('엑셀 파일에서 등록 가능한 품목 데이터를 찾지 못했습니다. 품명 열이 올바르게 입력되어 있는지 확인해 주세요.');
             }
 
-            // Execute Batch Bulk Registration
-            await apiRequest('/api/items/bulk', {
+            // Execute Batch Bulk Registration (apiRequest automatically handles backend or offline storageService)
+            const { data: bulkRes } = await apiRequest('/api/items/bulk', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(itemsToCreate)
             });
 
-            // Also synchronize with client storage directly
-            storageService.saveItemsBulk(itemsToCreate);
-
+            const registeredCount = (bulkRes && typeof bulkRes.success === 'number') ? bulkRes.success : itemsToCreate.length;
+            fileInput.value = '';
             closeModal('excelImportModal');
 
             await Swal.fire({
@@ -3003,7 +3002,7 @@ async function processExcelUpload() {
                 title: '엑셀 일괄 등록 완료!',
                 html: `
                     <div class="text-xs text-left space-y-1 mt-2">
-                        <p class="text-sm font-bold text-teal-700">총 <b>${itemsToCreate.length}개</b> 품목이 성공적으로 등록되었습니다.</p>
+                        <p class="text-sm font-bold text-teal-700">총 <b>${registeredCount}개</b> 품목이 성공적으로 등록되었습니다.</p>
                         <p class="text-slate-500">품목 마스터 및 초기 재고 수량이 시스템에 정상 반영되었습니다.</p>
                     </div>
                 `,
