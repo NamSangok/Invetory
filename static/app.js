@@ -2576,20 +2576,128 @@ async function submitProductionForm(e) {
     }
 }
 
+let _bomTemplateCandidates = [];
+
+function computeBOMProductSimilarity(targetProd, candidateProd) {
+    if (!targetProd || !candidateProd) return 0;
+    let score = 0;
+
+    const tName = (targetProd.name || '').trim().toLowerCase();
+    const cName = (candidateProd.name || '').trim().toLowerCase();
+    if (tName && cName) {
+        if (tName === cName) {
+            score += 100;
+        } else if (tName.includes(cName) || cName.includes(tName)) {
+            score += 50;
+        } else {
+            const tTokens = tName.split(/[\s\-_/()]+/).filter(Boolean);
+            const cTokens = new Set(cName.split(/[\s\-_/()]+/).filter(Boolean));
+            const shared = tTokens.filter(t => cTokens.has(t)).length;
+            score += shared * 20;
+        }
+    }
+
+    const tSpec = (targetProd.spec || '').trim().toLowerCase();
+    const cSpec = (candidateProd.spec || '').trim().toLowerCase();
+    if (tSpec && cSpec) {
+        const prefixLen = Math.min(4, tSpec.length, cSpec.length);
+        if (prefixLen >= 2 && tSpec.slice(0, prefixLen) === cSpec.slice(0, prefixLen)) {
+            score += 35;
+        }
+        const tPrefix = tSpec.split(/[-_\s(]/)[0];
+        const cPrefix = cSpec.split(/[-_\s(]/)[0];
+        if (tPrefix && tPrefix === cPrefix) {
+            score += 25;
+        }
+    }
+
+    if (targetProd.category && candidateProd.category && targetProd.category === candidateProd.category) {
+        score += 15;
+    }
+
+    return score;
+}
+
+function filterBOMTemplateOptions() {
+    const selectEl = document.getElementById('bomTemplateSourceSelect');
+    const searchEl = document.getElementById('bomTemplateSearch');
+    const applyBtn = document.getElementById('bomTemplateApplyBtn');
+    const hintEl = document.getElementById('bomTemplateCountHint');
+    if (!selectEl) return;
+
+    const q = (searchEl?.value || '').trim().toLowerCase();
+    const filtered = _bomTemplateCandidates.filter(c => {
+        if (!q) return true;
+        return (c.name || '').toLowerCase().includes(q) ||
+               (c.item_code || '').toLowerCase().includes(q) ||
+               (c.spec || '').toLowerCase().includes(q);
+    });
+
+    if (hintEl) {
+        hintEl.innerText = _bomTemplateCandidates.length > 0
+            ? `참고 가능 품목 ${_bomTemplateCandidates.length}건`
+            : '등록된 BOM 없음';
+    }
+
+    if (_bomTemplateCandidates.length === 0) {
+        selectEl.innerHTML = '<option value="">BOM이 구성된 다른 완제품이 아직 없습니다</option>';
+        selectEl.disabled = true;
+        if (applyBtn) applyBtn.disabled = true;
+        return;
+    }
+
+    selectEl.disabled = false;
+    if (applyBtn) applyBtn.disabled = false;
+
+    if (filtered.length === 0) {
+        selectEl.innerHTML = '<option value="">검색 결과와 일치하는 BOM 완제품이 없습니다</option>';
+        return;
+    }
+
+    selectEl.innerHTML = filtered.map((c, idx) => {
+        const tag = c._similarity >= 50 ? '★ 유사추천 ' : '';
+        const selected = idx === 0 && c._similarity >= 50 ? 'selected' : '';
+        return `<option value="${c.id}" ${selected}>${tag}[${escapeHtml(c.item_code)}] ${escapeHtml(c.name)} (${escapeHtml(c.spec || '-')}) - 부품 ${c.bom_count}종</option>`;
+    }).join('');
+}
+
 async function openEditBOMModal() {
     if (!selectedBOMProductId) return;
 
     document.getElementById('editBomProductId').value = selectedBOMProductId;
-    const prod = allProductsList.find(p => p.id === selectedBOMProductId);
+    const prod = allProductsList.find(p => Number(p.id) === Number(selectedBOMProductId));
     if (prod) {
-        document.getElementById('editBomModalSubtitle').innerText = `[${prod.name}] 1개 생산 시 소요되는 부품을 구성하세요.`;
+        document.getElementById('editBomModalSubtitle').innerText = `[${prod.name}${prod.spec ? ` / ${prod.spec}` : ''}] 1개 생산 시 소요되는 부품을 구성하세요.`;
     }
+
+    const statusMsg = document.getElementById('bomTemplateStatusMsg');
+    if (statusMsg) {
+        statusMsg.classList.add('hidden');
+        statusMsg.innerText = '';
+    }
+    const searchEl = document.getElementById('bomTemplateSearch');
+    if (searchEl) searchEl.value = '';
 
     const container = document.getElementById('editBomRowsContainer');
     container.innerHTML = '';
 
-    const { data: allParts } = await apiRequest('/api/items?item_type=part');
-    const { data: currentBOM } = await apiRequest(`/api/bom/${selectedBOMProductId}`);
+    const [{ data: allParts }, { data: currentBOM }, { data: latestProducts }] = await Promise.all([
+        apiRequest('/api/items?item_type=part'),
+        apiRequest(`/api/bom/${selectedBOMProductId}`),
+        apiRequest('/api/items?item_type=product')
+    ]);
+
+    if (Array.isArray(latestProducts) && latestProducts.length > 0) {
+        allProductsList = latestProducts;
+    }
+    const targetProd = allProductsList.find(p => Number(p.id) === Number(selectedBOMProductId)) || prod;
+
+    _bomTemplateCandidates = (allProductsList || [])
+        .filter(p => Number(p.id) !== Number(selectedBOMProductId) && Number(p.bom_count || 0) > 0)
+        .map(p => ({ ...p, _similarity: computeBOMProductSimilarity(targetProd, p) }))
+        .sort((a, b) => b._similarity - a._similarity || Number(a.id) - Number(b.id));
+
+    filterBOMTemplateOptions();
 
     if (!currentBOM || currentBOM.length === 0) {
         addBOMRow(allParts);
@@ -2601,6 +2709,75 @@ async function openEditBOMModal() {
 
     window._cachedPartsForBOM = allParts;
     openModal('editBomModal');
+}
+
+async function applyBOMTemplate() {
+    const selectEl = document.getElementById('bomTemplateSourceSelect');
+    const sourceId = parseInt(selectEl?.value, 10);
+    if (!sourceId) {
+        Swal.fire('품목 선택', '불러올 완제품을 선택해주세요.', 'warning');
+        return;
+    }
+
+    try {
+        const { data: templateBOM } = await apiRequest(`/api/bom/${sourceId}`);
+        if (!templateBOM || templateBOM.length === 0) {
+            Swal.fire('BOM 없음', '선택한 완제품에 저장된 부품 구성이 없습니다.', 'info');
+            return;
+        }
+
+        const container = document.getElementById('editBomRowsContainer');
+        const allParts = window._cachedPartsForBOM || [];
+        const existingRows = Array.from(container.querySelectorAll('> div'));
+        const existingValid = existingRows.filter(r => parseInt(r.querySelector('.bom-part-select')?.value, 10) > 0);
+
+        let mode = 'replace';
+        if (existingValid.length > 0) {
+            const choice = await Swal.fire({
+                title: '기존 BOM 목록 처리',
+                text: `현재 입력된 부품 ${existingValid.length}종이 있습니다. 선택한 품목의 BOM(${templateBOM.length}종)을 어떻게 적용할까요?`,
+                icon: 'question',
+                showDenyButton: true,
+                showCancelButton: true,
+                confirmButtonText: '기존 목록 덮어쓰기',
+                denyButtonText: '기존 목록에 추가(병합)',
+                cancelButtonText: '취소',
+                confirmButtonColor: '#0d9488',
+                denyButtonColor: '#0284c7'
+            });
+            if (choice.isDismissed) return;
+            if (choice.isDenied) mode = 'merge';
+        }
+
+        if (mode === 'replace') {
+            container.innerHTML = '';
+            templateBOM.forEach(b => addBOMRow(allParts, b.part_id, b.quantity_required));
+        } else {
+            // Merge: remove blank rows first, skip parts already present
+            existingRows.forEach(r => {
+                if (!parseInt(r.querySelector('.bom-part-select')?.value, 10)) r.remove();
+            });
+            const existingPartIds = new Set(
+                Array.from(container.querySelectorAll('.bom-part-select'))
+                    .map(s => parseInt(s.value, 10))
+                    .filter(Boolean)
+            );
+            templateBOM.forEach(b => {
+                if (!existingPartIds.has(Number(b.part_id))) {
+                    addBOMRow(allParts, b.part_id, b.quantity_required);
+                }
+            });
+        }
+
+        const sourceProd = _bomTemplateCandidates.find(p => Number(p.id) === sourceId);
+        const statusMsg = document.getElementById('bomTemplateStatusMsg');
+        if (statusMsg) {
+            statusMsg.innerText = `✓ [${sourceProd?.item_code || ''}] ${sourceProd?.name || ''} (${sourceProd?.spec || '-'})의 부품 ${templateBOM.length}종을 불러왔습니다. 수정 후 하단 'BOM 저장'을 눌러주세요.`;
+            statusMsg.classList.remove('hidden');
+        }
+    } catch (err) {
+        Swal.fire('불러오기 오류', err.message, 'error');
+    }
 }
 
 function addBOMRow(parts = null, selectedPartId = null, qty = 1) {
@@ -2615,7 +2792,7 @@ function addBOMRow(parts = null, selectedPartId = null, qty = 1) {
     div.innerHTML = `
         <select class="bom-part-select flex-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs">
             <option value="">부품을 선택하세요</option>
-            ${allParts.map(p => `<option value="${p.id}" ${p.id === selectedPartId ? 'selected' : ''}>[${p.item_code}] ${p.name} (${p.spec || '-'})</option>`).join('')}
+            ${allParts.map(p => `<option value="${p.id}" ${Number(p.id) === Number(selectedPartId) ? 'selected' : ''}>[${p.item_code}] ${p.name} (${p.spec || '-'})</option>`).join('')}
         </select>
         <div class="flex items-center space-x-1">
             <span class="text-xs text-slate-500 font-medium">소요량:</span>
