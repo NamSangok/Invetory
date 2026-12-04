@@ -2728,7 +2728,7 @@ async function applyBOMTemplate() {
 
         const container = document.getElementById('editBomRowsContainer');
         const allParts = window._cachedPartsForBOM || [];
-        const existingRows = Array.from(container.querySelectorAll('> div'));
+        const existingRows = Array.from(container.children);
         const existingValid = existingRows.filter(r => parseInt(r.querySelector('.bom-part-select')?.value, 10) > 0);
 
         let mode = 'replace';
